@@ -1,76 +1,141 @@
 import { aggregatePriceCandles } from './candle-aggregation.js'
+import { CANDLE_INTERVALS } from './market-records.js'
 
-const BASE = 300_000, HOUR = 3_600_000
-const periods = [['15m', 900_000], ['1H', HOUR]]
+const BASE = CANDLE_INTERVALS['5m']
+const HOUR = CANDLE_INTERVALS['1H']
+const parentTimeframes = ['15m', '1H']
+
+class LiveCandleSeries {
+  #rows = new Map()
+  #published = new Set()
+  #revision = 0
+  #prefixHour = null
+  #loading = null
+  #retryAt = 0
+  #latest
+  #receivedAt
+  #source
+
+  constructor(timestamp, source) {
+    this.#latest = timestamp
+    this.#source = source
+  }
+
+  observe(row, receivedAt) {
+    const previous = this.#rows.get(row.timestamp)
+    if (!row.confirmed && previous && (previous.confirmed || row.volume < previous.volume)) return Promise.resolve()
+    if (row.confirmed) this.#revision += 1
+    this.#rows.set(row.timestamp, row)
+    if (row.timestamp >= this.#latest) {
+      this.#latest = row.timestamp
+      this.#receivedAt = receivedAt
+    }
+    for (const timestamp of this.#rows.keys()) {
+      if (timestamp < this.#latest - HOUR) this.#rows.delete(timestamp)
+    }
+    this.#publish()
+    return this.#readPrefix()
+  }
+
+  #readPrefix() {
+    const hour = Math.floor(this.#latest / HOUR) * HOUR
+    if (this.#latest === hour) this.#prefixHour = hour
+    if (this.#prefixHour === hour || this.#loading || this.#retryAt > Date.now()) return this.#loading ?? Promise.resolve()
+    this.#prefixHour = hour
+
+    const revision = this.#revision
+    this.#loading = this.#source.read(hour, this.#latest - BASE).then(rows => {
+      if (!this.#source.isCurrent()) return
+      if (revision !== this.#revision) {
+        this.#prefixHour = null
+        return
+      }
+      for (const row of rows) {
+        if (!this.#rows.has(row.timestamp) && row.timestamp >= this.#latest - HOUR) this.#rows.set(row.timestamp, row)
+      }
+      this.#retryAt = 0
+      this.#publish()
+    }, () => {
+      if (!this.#source.isCurrent()) return
+      this.#prefixHour = null
+      this.#retryAt = Date.now() + 1000
+    }).finally(() => { this.#loading = null })
+    return this.#loading
+  }
+
+  correct(rows, replacement) {
+    const from = this.#latest - HOUR, through = this.#latest
+    const corrections = rows.filter(row => row.timeframe === '5m' && row.timestamp >= from && row.timestamp <= through)
+    if (!corrections.length && !(replacement && replacement.from <= through && replacement.through >= from)) return
+
+    this.#revision += 1
+    if (replacement) {
+      for (const timestamp of this.#rows.keys()) {
+        if (timestamp >= replacement.from && timestamp <= replacement.through) this.#rows.delete(timestamp)
+      }
+    }
+    for (const row of corrections) this.#rows.set(row.timestamp, row)
+    this.#publish()
+  }
+
+  #publish() {
+    for (const timeframe of parentTimeframes) {
+      const row = this.#formingParent(timeframe)
+      // Completed buckets are published only after their writer transaction.
+      if (row?.confirmed) continue
+      if (row) this.#published.add(timeframe)
+      else if (!this.#published.delete(timeframe)) continue
+      void this.#source.publish(timeframe, row, { receivedAt: this.#receivedAt })
+    }
+  }
+
+  #formingParent(timeframe) {
+    const interval = CANDLE_INTERVALS[timeframe]
+    const start = Math.floor(this.#latest / interval) * interval
+    const rows = []
+    for (let timestamp = start; timestamp <= this.#latest; timestamp += BASE) {
+      const row = this.#rows.get(timestamp)
+      if (!row) return null
+      rows.push(row)
+    }
+    const expected = (this.#latest - start) / BASE + 1
+    return rows.length === expected ? aggregatePriceCandles(rows, timeframe, { forming: true }) : null
+  }
+}
 
 /** Bounded live prefixes. A missing prefix is read once, outside live delivery. */
 export class CandleDerivations {
+  #series = new Map()
+
   constructor({ store, onLive }) {
-    this.store = store; this.onLive = onLive
-    this.series = new Map(); this.closed = false
+    this.store = store
+    this.onLive = onLive
   }
 
   observe(row, context = {}) {
-    if (this.closed || row.timeframe !== '5m') return Promise.resolve()
-    let state = this.series.get(row.instrument)
-    if (!state) {
-      state = { instrument: row.instrument, rows: new Map(), latest: row.timestamp, receivedAt: context.receivedAt, loadedHour: null, loading: null, published: new Set(), retryAt: 0, revision: 0 }
-      this.series.set(row.instrument, state)
+    if (!this.#series || row.timeframe !== '5m') return Promise.resolve()
+    const instId = row.instrument
+    let series = this.#series.get(instId)
+    if (!series) {
+      series = new LiveCandleSeries(row.timestamp, {
+        read: (from, through) => this.store.candles({ instrument: instId, timeframe: '5m', from, through }, 'background'),
+        publish: (timeframe, candle, context) => this.onLive(instId, timeframe, candle, context),
+        isCurrent: () => this.#series?.get(instId) === series,
+      })
+      this.#series.set(instId, series)
     }
-    const previous = state.rows.get(row.timestamp)
-    if (previous?.confirmed && !row.confirmed || previous && !row.confirmed && row.volume < previous.volume) return Promise.resolve()
-    if (row.confirmed) state.revision += 1
-    state.rows.set(row.timestamp, row)
-    if (row.timestamp >= state.latest) { state.latest = row.timestamp; state.receivedAt = context.receivedAt }
-    for (const stamp of state.rows.keys()) if (stamp < state.latest - HOUR) state.rows.delete(stamp)
-    this.publish(state)
-    const hour = Math.floor(state.latest / HOUR) * HOUR
-    if (state.latest === hour) state.loadedHour = hour
-    if (state.loadedHour === hour || state.loading || state.retryAt > Date.now()) return state.loading ?? Promise.resolve()
-    state.loadedHour = hour
-    const revision = state.revision
-    state.loading = this.store.candles({ instrument: row.instrument, timeframe: '5m', from: hour, through: state.latest - BASE }, 'background')
-      .then(rows => {
-        if (this.closed || this.series.get(row.instrument) !== state) return
-        if (state.revision !== revision) { state.loadedHour = null; return }
-        for (const value of rows) if (!state.rows.has(value.timestamp) && value.timestamp >= state.latest - HOUR) state.rows.set(value.timestamp, value)
-        state.retryAt = 0
-        this.publish(state)
-      }).catch(() => { if (this.series.get(row.instrument) === state) { state.loadedHour = null; state.retryAt = Date.now() + 1000 } })
-      .finally(() => { state.loading = null })
-    return state.loading
-  }
-
-  publish(state) {
-    if (this.closed || this.series.get(state.instrument) !== state) return
-    for (const [timeframe, interval] of periods) {
-      const start = Math.floor(state.latest / interval) * interval, rows = []
-      for (let stamp = start; stamp <= state.latest; stamp += BASE) {
-        const row = state.rows.get(stamp)
-        if (!row) break
-        rows.push(row)
-      }
-      const row = rows.length === (state.latest - start) / BASE + 1 ? aggregatePriceCandles(rows, timeframe, { forming: true }) : null
-      // Completed buckets are published only after their writer transaction.
-      if (row && !row.confirmed) {
-        state.published.add(timeframe)
-        void this.onLive(state.instrument, timeframe, row, { receivedAt: state.receivedAt })
-      } else if (!row && state.published.delete(timeframe)) void this.onLive(state.instrument, timeframe, null, { receivedAt: state.receivedAt })
-    }
+    return series.observe(row, context.receivedAt)
   }
 
   correct(instId, rows, replacement) {
-    const state = this.series.get(instId)
-    if (!state || this.closed) return
-    const from = state.latest - HOUR, through = state.latest
-    if (!rows.some(row => row.timeframe === '5m' && row.timestamp >= from && row.timestamp <= through)
-      && !(replacement && replacement.from <= through && replacement.through >= from)) return
-    state.revision += 1
-    if (replacement) for (const stamp of state.rows.keys()) if (stamp >= replacement.from && stamp <= replacement.through) state.rows.delete(stamp)
-    for (const row of rows) if (row.timeframe === '5m' && row.timestamp >= state.latest - HOUR && row.timestamp <= state.latest) state.rows.set(row.timestamp, row)
-    this.publish(state)
+    this.#series?.get(instId)?.correct(rows, replacement)
   }
 
-  remove(instIds) { for (const instId of instIds) this.series.delete(instId) }
-  close() { this.closed = true; this.series.clear() }
+  remove(instIds) {
+    for (const instId of instIds) this.#series?.delete(instId)
+  }
+
+  close() {
+    this.#series = null
+  }
 }

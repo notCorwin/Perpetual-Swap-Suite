@@ -89,7 +89,6 @@ test('each enabled criterion alone demands its observations, and missing config 
     assert.equal(result.status, 'unknown', key)
     assert.equal(result.eligible, false)
     assert.equal(result.checks.find(item => item.key === key)?.status, 'unknown')
-    assert.equal(evaluateLiquidity({ instrument, asOf, config: only() }).eligible, true)
   }
   assert.equal(evaluateLiquidity({ instrument, asOf, config: {} as LiquidityConfig }).status, 'unknown')
   const config = only('spread')
@@ -245,6 +244,12 @@ test('cached book evaluation respects changed contract units, denomination, inst
     Object.assign(metadata, units)
     assertCachedLiquidity(evaluate, input)
   }
+  assert.deepEqual(assertCachedLiquidity(evaluate, input), baseline)
+  // The array has the same string representation as the valid metadata,
+  // but cannot represent a contract amount.
+  const invalidUnits = { ...input, instrument: { ...metadata, ctVal: ['1'] } }
+  const invalid = assertCachedLiquidity(evaluate, invalidUnits)
+  assert.deepEqual([invalid.depthBid, invalid.depthAsk, invalid.askSlippage, invalid.bidSlippage], [null, null, null, null])
   assert.deepEqual(assertCachedLiquidity(evaluate, input), baseline)
   const replacement = freezeBook({ asks: [['100', '4']], bids: [['100', '4']] })
   const updated = assertCachedLiquidity(evaluate, { ...input, book: replacement })

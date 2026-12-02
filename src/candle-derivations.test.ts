@@ -49,6 +49,16 @@ test('live hydration is deduplicated and publishes the newest revision rather th
   derived.close()
 })
 
+test('a publication error after hydration rejects the observation', async () => {
+  const error = new Error('Live publication failed.')
+  const derived = new CandleDerivations({
+    store: { candles: async () => [child(0), child(1)] },
+    onLive: () => { throw error },
+  })
+  await assert.rejects(derived.observe(child(2, { confirmed: false })), error)
+  derived.close()
+})
+
 test('a retired instrument cannot publish a pending prefix from its former observation lifetime', async () => {
   let release!: (rows: CandleRecord[]) => void
   const emitted: CandleRecord[] = []
